@@ -152,15 +152,14 @@ def _printable(value: Any) -> str:
     return _CONTROL.sub(lambda match: match.group().encode("unicode_escape").decode("ascii"), str(value))
 
 
+def _s(count: int) -> str:
+    return "s" if count != 1 else ""
+
+
 def summarize_log(records: list[dict[str, Any]], unreadable: int = 0, output_format: str = "text") -> str:
     tools = Counter(_printable(entry.get("tool", "?")) for entry in records)
     sessions = {entry.get("session") for entry in records}
-    targets: Counter[str] = Counter()
-    for entry in records:
-        arguments = entry.get("arguments", {})
-        for key in ("target", "old", "new"):
-            if isinstance(arguments.get(key), str):
-                targets[_printable(arguments[key])] += 1
+    targets = _targets(records)
     failures = Counter(
         (_printable(entry.get("tool", "?")), _printable(entry.get("message", ""))) for entry in records if entry.get("outcome") != "ok"
     )
@@ -183,8 +182,7 @@ def summarize_log(records: list[dict[str, Any]], unreadable: int = 0, output_for
     if not records:
         return "The audit log has no calls" + (" in that period." if unreadable == 0 else f" ({unreadable} unreadable lines).")
     lines = [
-        f"{len(records):,} call{'s' if len(records) != 1 else ''} in {len(sessions)} session{'s' if len(sessions) != 1 else ''}, "
-        f"{times[0]} to {times[-1]}",
+        f"{len(records):,} call{_s(len(records))} in {len(sessions)} session{_s(len(sessions))}, {times[0]} to {times[-1]}",
         "",
         "By tool: " + " · ".join(f"{tool} {count:,}" for tool, count in tools.most_common()),
     ]
@@ -192,11 +190,21 @@ def summarize_log(records: list[dict[str, Any]], unreadable: int = 0, output_for
         lines += ["", "Paths asked about:"]
         lines += [f"  {target}  ×{count}" for target, count in targets.most_common(15)]
     if failures:
-        lines += ["", f"{sum(failures.values())} call{'s' if sum(failures.values()) != 1 else ''} failed or were refused:"]
+        failed = sum(failures.values())
+        lines += ["", f"{failed} call{_s(failed)} failed or were refused:"]
         lines += [f"  {tool}: {message}  ×{count}" for (tool, message), count in failures.most_common(10)]
     if unreadable:
-        lines += ["", f"note: {unreadable} line{'s' if unreadable != 1 else ''} couldn't be read."]
+        lines += ["", f"note: {unreadable} line{_s(unreadable)} couldn't be read."]
     return chr(10).join(lines)
+
+
+def _targets(records: list[dict[str, Any]]) -> Counter[str]:
+    """How often each path or database was asked about, by any tool argument that names one."""
+    targets: Counter[str] = Counter()
+    for entry in records:
+        arguments = entry.get("arguments", {})
+        targets.update(_printable(arguments[key]) for key in ("target", "old", "new") if isinstance(arguments.get(key), str))
+    return targets
 
 
 __all__ = ["AuditLog", "read_log", "summarize", "summarize_log"]

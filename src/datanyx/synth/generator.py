@@ -218,11 +218,10 @@ class _Generator:
         return label
 
     def value(self, node: Node, hint: str) -> Any:
-        rng = self.rng
         if isinstance(node, (Unknown, Null)):
             return None
         if isinstance(node, Boolean):
-            return rng.random() < 0.5
+            return self.rng.random() < 0.5
         if isinstance(node, Integer):
             return self._outlier(True) if self._mess() else self._integer(hint)
         if isinstance(node, Number):
@@ -232,22 +231,29 @@ class _Generator:
                 return self._messy_text(hint)
             return self._string(node.format, hint)
         if isinstance(node, Array):
-            if isinstance(node.items, Unknown):
-                return []
-            return [self.value(node.items, hint) for _ in range(rng.randint(self.min_items, 3))]
+            return self._array(node, hint)
         if isinstance(node, Object):
             return self.object(node)
         if isinstance(node, Union):
-            nulls = [o for o in node.options if isinstance(o, Null)]
-            others = [o for o in node.options if not isinstance(o, Null)]
-            if nulls and (not others or rng.random() < (2 * _NULL_CHANCE if self.messy else _NULL_CHANCE)):
-                return None
-            chosen = rng.choice(others)
-            if self.messy and isinstance(chosen, String) and chosen.format is None and any(isinstance(o, (Integer, Number)) for o in others):
-                # Text in a column of numbers is rarely prose: it is a marker for "missing", or a number written another way.
-                return self._number_as_text(hint)
-            return self.value(chosen, hint)
+            return self._union(node, hint)
         raise TypeError(f"unhandled node: {type(node).__name__}")
+
+    def _array(self, node: Array, hint: str) -> list[Any]:
+        if isinstance(node.items, Unknown):
+            return []
+        return [self.value(node.items, hint) for _ in range(self.rng.randint(self.min_items, 3))]
+
+    def _union(self, node: Union, hint: str) -> Any:
+        """A value of one of the options, or null now and then when null is one of them."""
+        nulls = [o for o in node.options if isinstance(o, Null)]
+        others = [o for o in node.options if not isinstance(o, Null)]
+        if nulls and (not others or self.rng.random() < (2 * _NULL_CHANCE if self.messy else _NULL_CHANCE)):
+            return None
+        chosen = self.rng.choice(others)
+        if self.messy and isinstance(chosen, String) and chosen.format is None and any(isinstance(o, (Integer, Number)) for o in others):
+            # Text in a column of numbers is rarely prose: it is a marker for "missing", or a number written another way.
+            return self._number_as_text(hint)
+        return self.value(chosen, hint)
 
     # --- mess --------------------------------------------------------------
 

@@ -51,141 +51,169 @@ def _closing(text: str, start: int) -> int:
 
 def _parse_shell(command: str, powershell: bool = False) -> list[_Segment]:
     """The simple commands in `command`. Each holds the code inside its `$(...)`, backticks, `<(...)` or `(...)`."""
-    segments: list[_Segment] = []
-    current = _Segment("")
-    buffer: list[str] = []
-    in_word = False
-    pending: str | None = None  # What the next word is: "read", "write", "input" or "heredoc" (its tag).
-    heredocs: list[tuple[str, _Segment]] = []  # Tags whose text starts on the next line.
-    start = position = 0
-    length = len(command)
+    return _ShellParser(command, powershell).parse()
 
-    def end_word() -> None:
-        nonlocal in_word, pending
-        if in_word:
-            word = "".join(buffer)
-            if pending == "read":
-                current.reads.append(word)
-            elif pending == "write":
-                current.writes.append(word)
-            elif pending == "input":
-                current.inputs.append(word)
-            elif pending == "heredoc":
-                heredocs.append((word, current))
-            elif pending is None:
-                current.words.append(word)
-            pending = None
-        buffer.clear()
-        in_word = False
 
-    def end_segment(at: int) -> None:
-        nonlocal current, start, pending
-        end_word()
-        pending = None
-        if current.words or current.reads or current.writes or current.inputs or current.inner:
-            current.text = command[start:at]
-            segments.append(current)
-        current = _Segment("")
-        start = at + 1
+class _ShellParser:
+    """One pass over a command. Each `_...` step reads one token from `position` and returns where the next starts."""
 
-    while position < length:
-        char = command[position]
+    def __init__(self, command: str, powershell: bool) -> None:
+        self.command = command
+        self.powershell = powershell
+        self.segments: list[_Segment] = []
+        self.current = _Segment("")
+        self.buffer: list[str] = []
+        self.in_word = False
+        self.pending: str | None = None  # What the next word is: "read", "write", "input" or "heredoc" (its tag).
+        self.heredocs: list[tuple[str, _Segment]] = []  # Tags whose text starts on the next line.
+        self.start = 0
+
+    def parse(self) -> list[_Segment]:
+        position = 0
+        while position < len(self.command):
+            position = self._step(position)
+        self._end_segment(len(self.command))
+        return self.segments
+
+    def _step(self, position: int) -> int:
+        command, char = self.command, self.command[position]
         if char == "'":
-            closing = command.find("'", position + 1)
-            if closing == -1:  # An apostrophe in plain text, not a quote.
-                buffer.append(char)
-                position += 1
-            else:
-                buffer.append(command[position + 1 : closing])
-                position = closing + 1
-            in_word = True
-        elif char == '"':
-            position = _double_quoted(command, position, buffer, current.inner, powershell)
-            in_word = True
-        elif char == "\\":
-            if command[position + 1 : position + 2] in ("\n", "\r"):
-                position += 2  # A line continuation.
-            else:
-                buffer.append(command[position : position + 2])  # Kept: on Windows it separates a path.
-                position += 2
-                in_word = True
-        elif char == "`" and powershell:  # There it is the escape character.
-            buffer.append(command[position + 1 : position + 2])
-            position += 2
-            in_word = True
-        elif char == "`":
-            closing = command.find("`", position + 1)
-            if closing == -1:
-                buffer.append(char)
-                position += 1
-            else:
-                current.inner.append(command[position + 1 : closing])
-                buffer.append(command[position : closing + 1])
-                position = closing + 1
-            in_word = True
-        elif command.startswith("$(", position):
+            return self._single_quoted(position)
+        if char == '"':
+            position = _double_quoted(command, position, self.buffer, self.current.inner, self.powershell)
+            self.in_word = True
+            return position
+        if char == "\\":
+            return self._backslash(position)
+        if char == "`":
+            return self._backtick(position)
+        if command.startswith("$(", position):
             closing = _closing(command, position + 2)
-            current.inner.append(command[position + 2 : closing])
-            buffer.append(command[position : closing + 1])
-            position = closing + 1
-            in_word = True
-        elif command.startswith(("<(", ">("), position):
-            end_word()
-            closing = _closing(command, position + 2)
-            current.inner.append(command[position + 2 : closing])
-            position = closing + 1
-        elif char == "(" and not in_word:  # A subshell: its `cd` doesn't outlast it.
-            closing = _closing(command, position + 1)
-            current.inner.append(command[position + 1 : closing])
-            position = closing + 1
-        elif char == "#" and not in_word:  # A comment, which nothing runs.
+            self.current.inner.append(command[position + 2 : closing])
+            self.buffer.append(command[position : closing + 1])
+            self.in_word = True
+            return closing + 1
+        if command.startswith(("<(", ">("), position):
+            self._end_word()
+            return self._inner(position + 2)
+        if char == "(" and not self.in_word:  # A subshell: its `cd` doesn't outlast it.
+            return self._inner(position + 1)
+        if char == "#" and not self.in_word:  # A comment, which nothing runs.
             newline = command.find("\n", position)
-            position = length if newline == -1 else newline
-        elif char in " \t":
-            end_word()
-            position += 1
-        elif command.startswith("&>", position):
-            end_word()
-            pending = "write"
-            position += 3 if command.startswith("&>>", position) else 2
-        elif char in "\r\n;|&()":
-            end_segment(position)
-            position += 1
-            if char == "\n" and heredocs:
-                position = _read_heredocs(command, position, heredocs)
-                start = position
-        elif char in "<>":
-            if (in_word and "".join(buffer).isdigit()) or (powershell and char == ">" and "".join(buffer) == "*"):  # The descriptor in 2>file or 0<file.
-                buffer.clear()
-                in_word = False
-            end_word()
-            stop = position
-            while stop < length and command[stop] in "<>":
+            return len(command) if newline == -1 else newline
+        if char in " \t":
+            self._end_word()
+            return position + 1
+        if command.startswith("&>", position):
+            self._end_word()
+            self.pending = "write"
+            return position + (3 if command.startswith("&>>", position) else 2)
+        if char in "\r\n;|&()":
+            return self._separator(position, char)
+        if char in "<>":
+            return self._redirection(position, char)
+        self.buffer.append(char)
+        self.in_word = True
+        return position + 1
+
+    def _single_quoted(self, position: int) -> int:
+        closing = self.command.find("'", position + 1)
+        self.in_word = True
+        if closing == -1:  # An apostrophe in plain text, not a quote.
+            self.buffer.append("'")
+            return position + 1
+        self.buffer.append(self.command[position + 1 : closing])
+        return closing + 1
+
+    def _backslash(self, position: int) -> int:
+        if self.command[position + 1 : position + 2] in ("\n", "\r"):
+            return position + 2  # A line continuation.
+        self.buffer.append(self.command[position : position + 2])  # Kept: on Windows it separates a path.
+        self.in_word = True
+        return position + 2
+
+    def _backtick(self, position: int) -> int:
+        command = self.command
+        self.in_word = True
+        if self.powershell:  # There it is the escape character.
+            self.buffer.append(command[position + 1 : position + 2])
+            return position + 2
+        closing = command.find("`", position + 1)
+        if closing == -1:
+            self.buffer.append("`")
+            return position + 1
+        self.current.inner.append(command[position + 1 : closing])
+        self.buffer.append(command[position : closing + 1])
+        return closing + 1
+
+    def _inner(self, opened: int) -> int:
+        """Code in parentheses that open just before `opened`, kept for checking on its own."""
+        closing = _closing(self.command, opened)
+        self.current.inner.append(self.command[opened:closing])
+        return closing + 1
+
+    def _separator(self, position: int, char: str) -> int:
+        self._end_segment(position)
+        position += 1
+        if char == "\n" and self.heredocs:
+            position = _read_heredocs(self.command, position, self.heredocs)
+            self.start = position
+        return position
+
+    def _redirection(self, position: int, char: str) -> int:
+        command, length = self.command, len(self.command)
+        word = "".join(self.buffer)
+        if (self.in_word and word.isdigit()) or (self.powershell and char == ">" and word == "*"):  # The descriptor in 2>file or 0<file.
+            self.buffer.clear()
+            self.in_word = False
+        self._end_word()
+        stop = position
+        while stop < length and command[stop] in "<>":
+            stop += 1
+        operator = command[position:stop]
+        if command[stop : stop + 1] == "&":  # 2>&1, or a descriptor with no file.
+            stop += 1
+            while stop < length and (command[stop].isdigit() or command[stop] == "-"):
                 stop += 1
-            operator = command[position:stop]
-            if command[stop : stop + 1] == "&":  # 2>&1, or a descriptor with no file.
+            return stop
+        if command[stop : stop + 1] == "|":
+            stop += 1
+        if operator == "<<<":
+            self.pending = "input"
+        elif operator.startswith("<<"):
+            self.pending = "heredoc"
+            if command[stop : stop + 1] == "-":
                 stop += 1
-                while stop < length and (command[stop].isdigit() or command[stop] == "-"):
-                    stop += 1
-                position = stop
-                continue
-            if command[stop : stop + 1] == "|":
-                stop += 1
-            if operator == "<<<":
-                pending = "input"
-            elif operator.startswith("<<"):
-                pending = "heredoc"
-                if command[stop : stop + 1] == "-":
-                    stop += 1
-            else:
-                pending = "read" if operator == "<" else "write"
-            position = stop
         else:
-            buffer.append(char)
-            in_word = True
-            position += 1
-    end_segment(length)
-    return segments
+            self.pending = "read" if operator == "<" else "write"
+        return stop
+
+    def _end_word(self) -> None:
+        if self.in_word:
+            word = "".join(self.buffer)
+            if self.pending == "read":
+                self.current.reads.append(word)
+            elif self.pending == "write":
+                self.current.writes.append(word)
+            elif self.pending == "input":
+                self.current.inputs.append(word)
+            elif self.pending == "heredoc":
+                self.heredocs.append((word, self.current))
+            elif self.pending is None:
+                self.current.words.append(word)
+            self.pending = None
+        self.buffer.clear()
+        self.in_word = False
+
+    def _end_segment(self, at: int) -> None:
+        self._end_word()
+        self.pending = None
+        current = self.current
+        if current.words or current.reads or current.writes or current.inputs or current.inner:
+            current.text = self.command[self.start : at]
+            self.segments.append(current)
+        self.current = _Segment("")
+        self.start = at + 1
 
 
 def _read_heredocs(command: str, position: int, heredocs: list[tuple[str, _Segment]]) -> int:

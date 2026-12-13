@@ -154,35 +154,48 @@ class _Visitor(ast.NodeVisitor):
     def derive(self, value: ast.AST) -> _Frame | None:
         """The frame an assigned value is, if it is clearly one."""
         if isinstance(value, ast.Call):
-            func = value.func
-            is_reader = (isinstance(func, ast.Attribute) and func.attr in _READERS and isinstance(func.value, ast.Name)
-                         and func.value.id in self.pandas_names) or (isinstance(func, ast.Name) and func.id in self.reader_names)
-            if is_reader and value.args and isinstance(value.args[0], ast.Constant) and isinstance(value.args[0].value, str):
-                table = self.find_table(value.args[0].value)
-                return _Frame(table, dict(table.columns), table.open) if table else None
-            if isinstance(func, ast.Attribute) and func.attr in _SAME_COLUMNS:
-                inner = self.frame_of(func.value)
-                if inner is None:
-                    return None
-                frame = inner.copy()
-                if func.attr == "reset_index":
-                    frame.columns.setdefault("index", Column())
-                if func.attr == "astype":
-                    frame.columns = {name: Column() for name in frame.columns}
-                return frame
-            return None
+            return self._derive_call(value)
         if isinstance(value, ast.Name):
             inner = self.frames.get(value.id)
             return inner.copy() if inner else None
         if isinstance(value, ast.Subscript):
-            inner = self.frame_of(value.value)
-            if inner is None:
-                return None
-            names = _names(value.slice)
-            if names and isinstance(value.slice, (ast.List, ast.Tuple)):
-                return _Frame(inner.table, {n: inner.columns[n] for n, _ in names if n in inner.columns}, inner.open)
-            if not names and not isinstance(value.slice, (ast.Constant, ast.Slice)):
-                return inner.copy()  # A filter: df[df["a"] > 1].
+            return self._derive_subscript(value)
+        return None
+
+    def _is_reader(self, func: ast.expr) -> bool:
+        """Whether `func` is `pd.read_csv` and the like, or one of them imported by name."""
+        if isinstance(func, ast.Attribute):
+            return func.attr in _READERS and isinstance(func.value, ast.Name) and func.value.id in self.pandas_names
+        return isinstance(func, ast.Name) and func.id in self.reader_names
+
+    def _derive_call(self, value: ast.Call) -> _Frame | None:
+        """A frame read from a named file, or a copy of one by a method that keeps its columns."""
+        func = value.func
+        if self._is_reader(func) and value.args and isinstance(value.args[0], ast.Constant) and isinstance(value.args[0].value, str):
+            table = self.find_table(value.args[0].value)
+            return _Frame(table, dict(table.columns), table.open) if table else None
+        if not (isinstance(func, ast.Attribute) and func.attr in _SAME_COLUMNS):
+            return None
+        inner = self.frame_of(func.value)
+        if inner is None:
+            return None
+        frame = inner.copy()
+        if func.attr == "reset_index":
+            frame.columns.setdefault("index", Column())
+        if func.attr == "astype":
+            frame.columns = {name: Column() for name in frame.columns}
+        return frame
+
+    def _derive_subscript(self, value: ast.Subscript) -> _Frame | None:
+        """`df[["a", "b"]]` keeps those columns; a filter such as `df[df["a"] > 1]` keeps them all."""
+        inner = self.frame_of(value.value)
+        if inner is None:
+            return None
+        names = _names(value.slice)
+        if names and isinstance(value.slice, (ast.List, ast.Tuple)):
+            return _Frame(inner.table, {n: inner.columns[n] for n, _ in names if n in inner.columns}, inner.open)
+        if not names and not isinstance(value.slice, (ast.Constant, ast.Slice)):
+            return inner.copy()  # A filter: df[df["a"] > 1].
         return None
 
     def visit_Assign(self, node: ast.Assign) -> None:

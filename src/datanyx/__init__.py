@@ -31,40 +31,59 @@ def extract(
     For a folder, every readable file in it is described (and in its subfolders,
     when `recursive` is set); `source` then limits which files are read.
     """
-    policy = policy or KeyPolicy()
     target = remote_url(target) or target  # A URL may be named by an environment variable.
-    if (policy.infer_keys or policy.column_hints or policy.public_columns) and policy.evidence is None:
-        policy = replace(
-            policy, evidence=Evidence(keys=policy.infer_keys, profiles=policy.column_hints, public=policy.public_columns)
-        )
-        if policy.public_columns and not os.path.isdir(target):
-            # So `orders.status` can name a single file. Used only to match a declaration; never output (a URL's query is dropped).
-            policy.evidence.file = os.path.basename(target.split("?")[0].replace("\\", "/"))
+    policy = _with_evidence(policy or KeyPolicy(), target)
     try:
-        if os.path.isdir(target):
-            if namespace is not None:
-                raise SourceError("a schema can only be selected for SQL databases")
-            table_source = table_folder_source(target, source)
-            if table_source is not None:
-                schema = table_source.extract(target, policy, namespace)
-            else:
-                schema = describe_folder(target, source, policy, recursive)
-        else:
-            schema = resolve_source(target, source).extract(target, policy, namespace)
+        schema = _read(target, source, policy, namespace, recursive)
     except RecursionError:
         raise SourceError("input is too deeply nested") from None
     schema = apply_selection(schema, policy)
-    if (policy.infer_keys or policy.column_hints or policy.public_columns) and policy.evidence is not None:
+    if _wants_evidence(policy) and policy.evidence is not None:
         schema = apply_evidence(schema, policy.evidence)
+    missing = _missing_hints(schema, policy)
+    return replace(schema, notes=(*schema.notes, *missing)) if missing else schema
+
+
+def _wants_evidence(policy: KeyPolicy) -> bool:
+    return bool(policy.infer_keys or policy.column_hints or policy.public_columns)
+
+
+def _with_evidence(policy: KeyPolicy, target: str) -> KeyPolicy:
+    """The policy with somewhere to gather evidence from the values, when a hint drawn from them was asked for."""
+    if not _wants_evidence(policy) or policy.evidence is not None:
+        return policy
+    evidence = Evidence(keys=policy.infer_keys, profiles=policy.column_hints, public=policy.public_columns)
+    if policy.public_columns and not os.path.isdir(target):
+        # So `orders.status` can name a single file. Used only to match a declaration; never output (a URL's query is dropped).
+        evidence.file = os.path.basename(target.split("?")[0].replace("\\", "/"))
+    return replace(policy, evidence=evidence)
+
+
+def _read(target: str, source: str | None, policy: KeyPolicy, namespace: str | None, recursive: bool) -> DataSchema:
+    """The schema of a file, a database, a table stored as a folder (Delta, Iceberg) or a folder of files."""
+    if not os.path.isdir(target):
+        return resolve_source(target, source).extract(target, policy, namespace)
+    if namespace is not None:
+        raise SourceError("a schema can only be selected for SQL databases")
+    table_source = table_folder_source(target, source)
+    if table_source is not None:
+        return table_source.extract(target, policy, namespace)
+    return describe_folder(target, source, policy, recursive)
+
+
+def _missing_hints(schema: DataSchema, policy: KeyPolicy) -> list[str]:
+    """Notes for each hint that was asked for but that this source couldn't give."""
+    notes: list[str] = []
+    if _wants_evidence(policy) and policy.evidence is not None:
         if policy.public_columns and not policy.evidence.tables:
-            schema = replace(schema, notes=(*schema.notes, "no values were listed for public columns: this kind of source can't give them without reading rows"))
+            notes.append("no values were listed for public columns: this kind of source can't give them without reading rows")
         if policy.column_hints and not any(_has_profile(e) for e in schema.entities):
-            schema = replace(schema, notes=(*schema.notes, "no column hints: this kind of source can't give them without reading rows, or no table had enough rows"))
+            notes.append("no column hints: this kind of source can't give them without reading rows, or no table had enough rows")
         if policy.infer_keys and not any(e.foreign_keys or e.inferred_unique_keys or _has_unique(e) for e in schema.entities):
-            schema = replace(schema, notes=(*schema.notes, "no unique columns or joins were inferred; this kind of source may not support it, or no key-looking column qualified"))
+            notes.append("no unique columns or joins were inferred; this kind of source may not support it, or no key-looking column qualified")
     if policy.scale_hints and not any(entity.scale for entity in schema.entities):
-        schema = replace(schema, notes=(*schema.notes, "no row-count hints: this kind of source can't give one without reading it"))
-    return schema
+        notes.append("no row-count hints: this kind of source can't give one without reading it")
+    return notes
 
 
 def _has_profile(entity) -> bool:

@@ -221,16 +221,25 @@ def _entities(tables: dict[str, _Table], dialect: str, policy: KeyPolicy, notes:
     return tuple(entities)
 
 
+def _foreign_key(
+    declared: tuple[tuple[str, ...], str, tuple[str, ...]], own: frozenset[str], tables: dict[str, _Table], visible: dict[str, frozenset[str]]
+) -> ForeignKey | None:
+    """A declared foreign key, if both its tables and all its columns can be shown."""
+    columns, target, target_columns = declared
+    referenced = _find_name(tables, target)
+    if not referenced:
+        return None
+    sources = [_find_name(own, c) for c in columns]
+    targets = [_find_name(visible[referenced], c) for c in target_columns]
+    if not targets or None in sources or None in targets or len(sources) != len(targets):
+        return None
+    return ForeignKey(tuple(c for c in sources if c), referenced, tuple(c for c in targets if c))
+
+
 def _entity(name: str, table: _Table, node: Object, tables: dict[str, _Table], visible: dict[str, frozenset[str]]) -> Entity:
     own = visible[name]
     primary = tuple(table.primary_key) if table.primary_key and all(c in own for c in table.primary_key) else ()
-    keys = []
-    for columns, target, target_columns in table.foreign_keys:
-        referenced = _find_name(tables, target)
-        sources = [_find_name(own, c) for c in columns]
-        targets = [_find_name(visible[referenced], c) for c in target_columns] if referenced else []
-        if referenced and targets and None not in sources and None not in targets and len(sources) == len(targets):
-            keys.append(ForeignKey(tuple(c for c in sources if c), referenced, tuple(c for c in targets if c)))
+    keys = [key for declared in table.foreign_keys if (key := _foreign_key(declared, own, tables, visible))]
     single = {columns[0] for columns in table.unique if len(columns) == 1 and columns[0] in own and (columns[0],) != primary}
     node = Object(
         {n: replace(f, unique=True, unique_declared=True) if n in single else f for n, f in node.fields.items()},
