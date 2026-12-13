@@ -12,7 +12,7 @@ its name, and what its values look like.
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -57,44 +57,53 @@ def column_words(name: str) -> list[str]:
     return _SPLIT.findall(_CAMEL.sub(r"\1 \2", name).lower())
 
 
+_Rule = Callable[[list[str], set[str]], bool]
+
+
+def _any(*terms: str) -> _Rule:
+    """A rule that holds when the name has one of `terms` as a word."""
+    wanted = frozenset(terms)
+    return lambda _words, w: bool(w & wanted)
+
+
+def _name_with(*terms: str) -> _Rule:
+    """A rule for "name" qualified by one of `terms`, such as first name."""
+    wanted = frozenset(terms)
+    return lambda _words, w: "name" in w and bool(w & wanted)
+
+
+_NOT_A_PERSON = frozenset({"file", "table", "column", "host", "path", "domain", "type", "key", "product"})
+
+#: In order: the first rule that holds decides. Secrets and ids come first, so `email_id` is an id.
+_NAME_RULES: tuple[tuple[_Rule, str, str], ...] = (
+    (lambda _words, w: bool(w & {"password", "passwd", "secret", "token", "apikey", "credential", "credentials"}) or {"api", "key"} <= w,
+     "token", "the name says it is a secret"),
+    (lambda words, _w: bool(words) and words[-1] in {"id", "uuid", "guid"}, "id", "the name ends in id"),
+    (_any("email", "mail"), "email", "the name says email"),
+    (lambda words, w: _name_with("first", "given")(words, w) or "forename" in w, "first_name", "the name says first name"),
+    (lambda words, w: _name_with("last", "family")(words, w) or "surname" in w, "last_name", "the name says last name"),
+    (_any("phone", "tel", "telephone", "mobile", "fax", "cell"), "phone", "the name says phone"),
+    (_any("zip", "postal", "postcode"), "postal", "the name says postal code"),
+    (_any("ip", "ipaddress"), "ip", "the name says IP address"),
+    (_any("address", "street"), "address", "the name says address"),
+    (_any("city", "town"), "city", "the name says city"),
+    (_any("company", "employer", "organization", "organisation", "org"), "company", "the name says company"),
+    (_any("url", "website", "link", "uri", "homepage"), "url", "the name says URL"),
+    (_any("dob", "birth", "birthday", "birthdate"), "date", "the name says birth date"),
+    (_any("ssn", "passport", "iban", "card", "account", "tax", "national", "licence", "license"), "id", "the name says an official number"),
+    (lambda words, w: _any("username", "handle")(words, w) or w == {"login"} or {"user", "name"} <= w, "id", "the name says a login"),
+    (lambda _words, w: "name" in w and not w & _NOT_A_PERSON, "name", "the name says name"),
+    (lambda _words, w: bool(w) and w <= _PERSON_WORDS | {"name"}, "name", _WEAK),
+    (_any("notes", "note", "comment", "comments", "description", "message", "body", "text", "summary", "remarks", "bio", "content", "feedback"),
+     "text", "the name says free text"),
+)
+
+
 def _by_name(words: list[str]) -> tuple[str, str] | None:
     w = set(words)
-    if w & {"password", "passwd", "secret", "token", "apikey", "credential", "credentials"} or {"api", "key"} <= w:
-        return "token", "the name says it is a secret"
-    if words and words[-1] in {"id", "uuid", "guid"}:
-        return "id", "the name ends in id"
-    if w & {"email", "mail"}:
-        return "email", "the name says email"
-    if ("name" in w and w & {"first", "given"}) or "forename" in w:
-        return "first_name", "the name says first name"
-    if ("name" in w and w & {"last", "family"}) or "surname" in w:
-        return "last_name", "the name says last name"
-    if w & {"phone", "tel", "telephone", "mobile", "fax", "cell"}:
-        return "phone", "the name says phone"
-    if w & {"zip", "postal", "postcode"}:
-        return "postal", "the name says postal code"
-    if "ip" in w or "ipaddress" in w:
-        return "ip", "the name says IP address"
-    if w & {"address", "street"}:
-        return "address", "the name says address"
-    if w & {"city", "town"}:
-        return "city", "the name says city"
-    if w & {"company", "employer", "organization", "organisation", "org"}:
-        return "company", "the name says company"
-    if w & {"url", "website", "link", "uri", "homepage"}:
-        return "url", "the name says URL"
-    if w & {"dob", "birth", "birthday", "birthdate"}:
-        return "date", "the name says birth date"
-    if w & {"ssn", "passport", "iban", "card", "account", "tax", "national", "licence", "license"}:
-        return "id", "the name says an official number"
-    if w & {"username", "handle"} or w == {"login"} or ("user" in w and "name" in w):
-        return "id", "the name says a login"
-    if "name" in w and not w & {"file", "table", "column", "host", "path", "domain", "type", "key", "product"}:
-        return "name", "the name says name"
-    if w and w <= _PERSON_WORDS | {"name"}:
-        return "name", _WEAK
-    if w & {"notes", "note", "comment", "comments", "description", "message", "body", "text", "summary", "remarks", "bio", "content", "feedback"}:
-        return "text", "the name says free text"
+    for rule, kind, reason in _NAME_RULES:
+        if rule(words, w):
+            return kind, reason
     return None
 
 
@@ -132,38 +141,54 @@ def _by_values(values: list[str]) -> tuple[str, str] | None:
 _NUMERIC_KINDS = frozenset({"id", "date", "phone", "postal", "token"})
 
 
+_AS_KEY = Treatment("id", "it is a key, so joins must keep working")
+
+
 def classify(name: str, values: Iterable[Any], is_key: bool = False) -> Treatment:
     """What one column holds. A name that says text-only data doesn't fit numbers, so those are kept and flagged."""
     sample = list(values)
-    has_binary = any(isinstance(v, (bytes, memoryview)) for v in sample)
     present = [v for v in sample if v is not None and v != ""]
     strings = [v for v in sample if isinstance(v, str) and v.strip()]
-    # Text worth a second look: not a number or a date written as text.
-    texty = [v for v in strings if not _is_number(v) and not _DATE_VALUE.fullmatch(v.strip())]
-    only_text = len(strings) == len([v for v in sample if v is not None and v != ""])
+    guess = _guess(name, strings, only_text=len(strings) == len(present))
+    if guess is None:
+        if is_key:
+            return _AS_KEY
+        # Text worth a second look: not a number or a date written as text.
+        texty = any(not _is_number(v) and not _DATE_VALUE.fullmatch(v.strip()) for v in strings)
+        has_binary = any(isinstance(v, (bytes, memoryview)) for v in sample)
+        return Treatment("keep", "nothing personal was recognised", review=texty or has_binary)
+    return _settle(guess, is_key, numeric=bool(present) and not strings)
+
+
+def _guess(name: str, strings: list[str], only_text: bool) -> tuple[str, str] | None:
+    """The kind the name suggests, or the values when the name says nothing or only hints at a person."""
     guess = _by_name(column_words(name))
-    if guess is not None and guess[1] == _WEAK and strings and only_text:
+    if not (strings and only_text):
+        return guess
+    if guess is None:
+        return _by_values(strings)
+    if guess[1] == _WEAK:
         # A name like "contact" is a weak hint: what the values are is stronger.
         better = _by_values(strings)
         if better is not None and better[0] != "keep":
-            guess = better
-    if guess is None and strings and only_text:
-        guess = _by_values(strings)
-    if guess is None:
-        if is_key:
-            return Treatment("id", "it is a key, so joins must keep working")
-        return Treatment("keep", "nothing personal was recognised", review=bool(texty) or has_binary)
+            return better
+    return guess
+
+
+def _settle(guess: tuple[str, str], is_key: bool, numeric: bool) -> Treatment:
+    """The treatment for a guessed kind, given whether the column is a key and whether its values are all non-text.
+
+    With nothing to look at, the name is all there is: the column may fill up after the sample."""
     kind, reason = guess
     if kind == "keep":
         return Treatment("keep", reason)
-    # With nothing to look at, the name is all there is: the column may fill up after the sample.
-    if is_key and present and not strings and kind not in _NUMERIC_KINDS:
-        # A numeric key or foreign key is permuted whatever its name says, or its joins would break.
-        return Treatment("id", "it is a key, so joins must keep working")
-    if present and not strings and kind not in _NUMERIC_KINDS:
+    if numeric and kind not in _NUMERIC_KINDS:
+        if is_key:
+            # A numeric key or foreign key is permuted whatever its name says, or its joins would break.
+            return _AS_KEY
         return Treatment("keep", "the name suggests personal data, but the values aren't text", review=True)
-    if is_key and kind in ("text",):
-        return Treatment("id", "it is a key, so joins must keep working")
+    if is_key and kind == "text":
+        return _AS_KEY
     return Treatment(kind, reason)
 
 

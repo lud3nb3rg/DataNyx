@@ -311,13 +311,13 @@ def render_report(report: ScanReport, output_format: str = "text") -> str:
     return _text(report)
 
 
+def _s(count: int) -> str:
+    return "s" if count != 1 else ""
+
+
 def _text(report: ScanReport) -> str:
-    skipped = []
-    if report.too_large:
-        skipped.append(f"{report.too_large} too large")
-    if report.binary:
-        skipped.append(f"{report.binary} binary")
-    head = f"Scanned {report.scanned:,} file{'s' if report.scanned != 1 else ''}"
+    skipped = [f"{count} {why}" for count, why in ((report.too_large, "too large"), (report.binary, "binary")) if count]
+    head = f"Scanned {report.scanned:,} file{_s(report.scanned)}"
     lines = [head + (f" ({', '.join(skipped)} skipped)." if skipped else ".")]
 
     if report.clean and report.complete:
@@ -325,34 +325,49 @@ def _text(report: ScanReport) -> str:
     elif report.clean:
         lines.append("Nothing found in the files that were read, but some weren't, so this doesn't show the folder is clean.")
     else:
-        lines += ["", f"{len(report.findings):,} file{'s' if len(report.findings) != 1 else ''} with findings:"]
-        width = min(max(len(item.display) for item in report.findings), 60)
-        for item in report.findings:
-            kinds = " · ".join(f"{kind} {count:,}" for kind, count in sorted(item.counts.items(), key=lambda pair: -pair[1]))
-            lines.append(f"  {item.display.ljust(width)}  {kinds}")
-            for kind in sorted(item.lines):
-                if kind == SECRET or item.counts[kind] <= 3:
-                    lines.append(f"  {' ' * width}  {kind} on line{'s' if len(item.lines[kind]) > 1 else ''} {_numbers(item.lines[kind])}")
-        totals = " · ".join(f"{kind} {count:,}" for kind, count in report.totals.most_common())
-        lines += ["", f"Total: {totals}"]
-
-    if report.not_scanned_data:
-        shown = ", ".join(report.not_scanned_data[:12]) + (" …" if len(report.not_scanned_data) > 12 else "")
-        lines += ["", f"Not scanned, but these binary data files may hold personal data: {shown}"]
-    others = [name for name in report.unscanned if name not in report.not_scanned_data]
-    if others:
-        shown = ", ".join(others[:12]) + (" …" if len(others) > 12 else "")
-        lines += ["", f"Not scanned, because they are too large or couldn't be read: {shown}"]
-    if report.unscanned:
-        lines.append("--fail-on-findings fails until these are excluded, or --max-size is raised, or --allow-unscanned is passed.")
+        lines += _findings_text(report)
+    lines += _unscanned_text(report)
     if report.hidden_names:
         lines += [
             "",
-            f"note: {report.hidden_names} file name{'s' if report.hidden_names != 1 else ''} looked like data, so "
+            f"note: {report.hidden_names} file name{_s(report.hidden_names)} looked like data, so "
             "they are shown as file_N. Use --show-paths to see real paths, and run it yourself rather than through an agent.",
         ]
     lines += ["", "Names of people, companies and places are only found with --ner."]
     return chr(10).join(lines)
+
+
+def _findings_text(report: ScanReport) -> list[str]:
+    """Each file with findings, by kind, with line numbers for secrets and for kinds found only a few times."""
+    lines = ["", f"{len(report.findings):,} file{_s(len(report.findings))} with findings:"]
+    width = min(max(len(item.display) for item in report.findings), 60)
+    for item in report.findings:
+        kinds = " · ".join(f"{kind} {count:,}" for kind, count in sorted(item.counts.items(), key=lambda pair: -pair[1]))
+        lines.append(f"  {item.display.ljust(width)}  {kinds}")
+        lines += [
+            f"  {' ' * width}  {kind} on line{'s' if len(item.lines[kind]) > 1 else ''} {_numbers(item.lines[kind])}"
+            for kind in sorted(item.lines)
+            if kind == SECRET or item.counts[kind] <= 3
+        ]
+    totals = " · ".join(f"{kind} {count:,}" for kind, count in report.totals.most_common())
+    return [*lines, "", f"Total: {totals}"]
+
+
+def _unscanned_text(report: ScanReport) -> list[str]:
+    """The files that weren't read, and what that means for --fail-on-findings."""
+    lines: list[str] = []
+    if report.not_scanned_data:
+        lines += ["", f"Not scanned, but these binary data files may hold personal data: {_first_names(report.not_scanned_data)}"]
+    others = [name for name in report.unscanned if name not in report.not_scanned_data]
+    if others:
+        lines += ["", f"Not scanned, because they are too large or couldn't be read: {_first_names(others)}"]
+    if report.unscanned:
+        lines.append("--fail-on-findings fails until these are excluded, or --max-size is raised, or --allow-unscanned is passed.")
+    return lines
+
+
+def _first_names(names: list[str]) -> str:
+    return ", ".join(names[:12]) + (" …" if len(names) > 12 else "")
 
 
 def _numbers(values: list[int]) -> str:

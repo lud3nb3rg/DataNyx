@@ -68,13 +68,7 @@ class DuckDbSource(Source):
 
 
 def _describe(connection, policy: KeyPolicy, schema: str, kind: str) -> DataSchema:
-    tables = [
-        name
-        for (name,) in connection.execute(
-            "select table_name from information_schema.tables where table_schema = ? and table_type = 'BASE TABLE' order by table_name",
-            [schema],
-        ).fetchall()
-    ]
+    tables = _table_names(connection, schema)
     notes: list[str] = []
     if not tables:
         notes.append("no tables found")
@@ -82,36 +76,10 @@ def _describe(connection, policy: KeyPolicy, schema: str, kind: str) -> DataSche
     if len(visible_tables) != len(tables):
         notes.append("hid data-like table names (key shape)")
 
-    columns: dict[str, list[tuple[str, str, bool]]] = {name: [] for name in visible_tables}
-    for table, column, data_type, nullable in connection.execute(
-        "select table_name, column_name, data_type, is_nullable from information_schema.columns "
-        "where table_schema = ? order by table_name, ordinal_position",
-        [schema],
-    ).fetchall():
-        if table in columns:
-            columns[table].append((column, data_type, nullable == "YES"))
-
-    primary_keys: dict[str, list[str]] = {}
-    foreign_rows: list[tuple[str, list[str], str, list[str]]] = []
-    for table, ctype, names, referenced, referenced_names in connection.execute(
-        "select table_name, constraint_type, constraint_column_names, referenced_table, referenced_column_names "
-        "from duckdb_constraints() where schema_name = ?",
-        [schema],
-    ).fetchall():
-        if ctype == "PRIMARY KEY":
-            primary_keys[table] = list(names)
-        elif ctype == "FOREIGN KEY" and referenced:
-            foreign_rows.append((table, list(names), referenced, list(referenced_names)))
-
-    sizes: dict[str, int] = {}
-    if policy.scale_hints:  # The catalog's own row estimate: no table is read.
-        sizes = {
-            table: int(size)
-            for table, size in connection.execute(
-                "select table_name, estimated_size from duckdb_tables() where schema_name = ?", [schema]
-            ).fetchall()
-            if size is not None
-        }
+    columns = _columns(connection, schema, visible_tables)
+    primary_keys, foreign_rows = _constraints(connection, schema)
+    # The catalog's own row estimate: no table is read.
+    sizes = _estimated_sizes(connection, schema) if policy.scale_hints else {}
     visible: dict[str, frozenset[str]] = {}
     for table in visible_tables:
         hide_all = f"$.{table}" in policy.map_paths
@@ -124,14 +92,65 @@ def _describe(connection, policy: KeyPolicy, schema: str, kind: str) -> DataSche
         keys = tuple(
             ForeignKey(tuple(names), referenced, tuple(referenced_names))
             for owner, names, referenced, referenced_names in foreign_rows
-            if owner == table
-            and referenced in visible
-            and all(n in visible[table] for n in names)
-            and all(n in visible[referenced] for n in referenced_names)
+            if owner == table and _all_visible(visible, table, names) and _all_visible(visible, referenced, referenced_names)
         )
         entity = _entity(table, columns[table], set(key), shown_key, keys, policy, notes)
         entities.append(replace(entity, scale=scale_for(policy, sizes.get(table))))
     return DataSchema(kind, tuple(entities), tuple(notes))
+
+
+def _all_visible(visible: dict[str, frozenset[str]], table: str, names: list[str]) -> bool:
+    """Whether a table can be shown, and every one of `names` in it."""
+    return table in visible and all(n in visible[table] for n in names)
+
+
+def _table_names(connection, schema: str) -> list[str]:
+    return [
+        name
+        for (name,) in connection.execute(
+            "select table_name from information_schema.tables where table_schema = ? and table_type = 'BASE TABLE' order by table_name",
+            [schema],
+        ).fetchall()
+    ]
+
+
+def _columns(connection, schema: str, tables: list[str]) -> dict[str, list[tuple[str, str, bool]]]:
+    """Name, type and whether it may be null, for each column of `tables`, in their order."""
+    columns: dict[str, list[tuple[str, str, bool]]] = {name: [] for name in tables}
+    for table, column, data_type, nullable in connection.execute(
+        "select table_name, column_name, data_type, is_nullable from information_schema.columns "
+        "where table_schema = ? order by table_name, ordinal_position",
+        [schema],
+    ).fetchall():
+        if table in columns:
+            columns[table].append((column, data_type, nullable == "YES"))
+    return columns
+
+
+def _constraints(connection, schema: str) -> tuple[dict[str, list[str]], list[tuple[str, list[str], str, list[str]]]]:
+    """Each table's primary key, and every foreign key as (table, columns, referenced table, referenced columns)."""
+    primary_keys: dict[str, list[str]] = {}
+    foreign_rows: list[tuple[str, list[str], str, list[str]]] = []
+    for table, ctype, names, referenced, referenced_names in connection.execute(
+        "select table_name, constraint_type, constraint_column_names, referenced_table, referenced_column_names "
+        "from duckdb_constraints() where schema_name = ?",
+        [schema],
+    ).fetchall():
+        if ctype == "PRIMARY KEY":
+            primary_keys[table] = list(names)
+        elif ctype == "FOREIGN KEY" and referenced:
+            foreign_rows.append((table, list(names), referenced, list(referenced_names)))
+    return primary_keys, foreign_rows
+
+
+def _estimated_sizes(connection, schema: str) -> dict[str, int]:
+    return {
+        table: int(size)
+        for table, size in connection.execute(
+            "select table_name, estimated_size from duckdb_tables() where schema_name = ?", [schema]
+        ).fetchall()
+        if size is not None
+    }
 
 
 def _entity(table, columns, key_columns, primary_key, foreign_keys, policy: KeyPolicy, notes: list[str]) -> Entity:

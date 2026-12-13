@@ -39,7 +39,7 @@ from itertools import combinations
 from typing import Any
 
 from .privacy import looks_like_data_value
-from .schema import Array, DataSchema, Field, ForeignKey, Node, Object
+from .schema import Array, DataSchema, Entity, Field, ForeignKey, Node, Object
 
 MIN_ROWS = 20
 MAX_TRACKED_LABELS = 200
@@ -425,58 +425,12 @@ def apply_evidence(schema: DataSchema, evidence: Evidence) -> DataSchema:
     fields = [_fields_of(entity.node) for entity in entities]
     tables = [evidence.tables.get(entity.name) for entity in entities]
 
-    unique: list[set[str]] = [set() for _ in entities]
-    composite: list[list[tuple[str, str]]] = [[] for _ in entities]
-    joins: list[Join] = []
-    keys: list[list[ForeignKey]] = [list(entity.foreign_keys) for entity in entities]
-    if evidence.keys:
-        unique = [{name for name in fields[i] if table is not None and table.is_unique(name)} for i, table in enumerate(tables)]
-        composite = [
-            [pair for pair in table.composite_unique() if pair[0] in fields[i] and pair[1] in fields[i]] if table is not None else []
-            for i, table in enumerate(tables)
-        ]
-        joins = _candidate_joins(entities, fields, tables, unique) + _candidate_pair_joins(fields, tables, composite)
-        # Two tables that each hold the other's key under one name are a tie, not a join: neither is the parent.
-        seen = set(joins)
-        joins = [item for item in joins if (item[2], item[3], item[0], item[1]) not in seen]
-        for child, names, parent, target in joins:
-            keys[child].append(ForeignKey(names, entities[parent].name or "", target, inferred=True))
+    unique, composite, joins, keys = _key_hints(entities, fields, tables, evidence.keys)
+    profiles = _profiles(fields, tables) if evidence.profiles else [{} for _ in entities]
+    labelled, label_notes = _public_labels(entities, fields, tables, evidence) if evidence.public else ([{} for _ in entities], [])
 
-    profiles: list[dict[str, tuple[str, ...]]] = [{} for _ in entities]
-    if evidence.profiles:
-        for i, table in enumerate(tables):
-            if table is not None:
-                profiles[i] = {name: phrases for name in fields[i] if (phrases := table.phrases(name))}
-
-    labelled: list[dict[str, tuple[str, ...]]] = [{} for _ in entities]
-    label_notes: list[str] = []
-    if evidence.public:
-        for i, table in enumerate(tables):
-            if table is None:
-                continue
-            for name in fields[i]:
-                outcome = table.label_values(name)
-                if outcome is None:
-                    continue
-                values, reason, left_out = outcome
-                where = f"{name} (in {entities[i].name})" if len(entities) > 1 and entities[i].name else name
-                if values:
-                    labelled[i][name] = values
-                    if left_out:
-                        label_notes.append(
-                            f"{where}: values seen fewer than {MIN_LABEL_COUNT} times, or that are not plain labels, are left out of the list"
-                        )
-                else:
-                    label_notes.append(f"{where}: values not listed, because {reason}")
-        missing = sorted(evidence.public - evidence.matched)
-        if missing:
-            label_notes.append(f"declared public but not found as a column: {', '.join(missing)}")
-    listed = sum(len(items) for items in labelled)
-
-    flagged = sum(len(columns) for columns in unique)
-    pairs = sum(len(items) for items in composite)
-    profiled = sum(len(items) for items in profiles)
-    if not (flagged or pairs or joins or profiled or listed or label_notes):
+    notes = _evidence_notes(entities, unique, composite, joins, profiles, labelled)
+    if not (notes or label_notes):
         return schema
     result = [
         replace(
@@ -487,31 +441,99 @@ def apply_evidence(schema: DataSchema, evidence: Evidence) -> DataSchema:
         )
         for i, entity in enumerate(entities)
     ]
-    notes = list(schema.notes)
+    return DataSchema(schema.source_kind, tuple(result), (*schema.notes, *notes, *label_notes))
+
+
+def _evidence_notes(
+    entities: list[Entity],
+    unique: list[set[str]],
+    composite: list[list[tuple[str, str]]],
+    joins: list[Join],
+    profiles: list[dict[str, tuple[str, ...]]],
+    labelled: list[dict[str, tuple[str, ...]]],
+) -> list[str]:
+    """One note for each kind of hint that was added; none when nothing was."""
+    notes: list[str] = []
+    flagged = sum(len(columns) for columns in unique)
+    pairs = sum(len(items) for items in composite)
     if flagged or pairs or joins:
         extra = f", {pairs} composite unique key(s)" if pairs else ""
         notes.append(
             f"inferred {flagged} unique column(s){extra} and {len(joins)} join(s) from the values; "
             "they are guesses, and nothing enforces them"
         )
-    if profiled:
+    if any(profiles):
         notes.append("column hints are ranges taken from the values; they describe the data as it was read")
-    if listed:
-        shown = ", ".join(
-            sorted(
-                {
-                    f"{name} (in {entities[i].name})" if len(entities) > 1 and entities[i].name else name
-                    for i, items in enumerate(labelled)
-                    for name in items
-                }
-            )
-        )
+    if any(labelled):
+        shown = ", ".join(sorted({_where(entities, i, name) for i, items in enumerate(labelled) for name in items}))
         notes.append(
             f"the values of these columns are listed because their owner declared them public: {shown}. "
             "They are sorted and never counted, and no other value is shown"
         )
-    notes.extend(label_notes)
-    return DataSchema(schema.source_kind, tuple(result), tuple(notes))
+    return notes
+
+
+def _where(entities: list[Entity], i: int, name: str) -> str:
+    """A column as a note names it: with its table when there is more than one table."""
+    return f"{name} (in {entities[i].name})" if len(entities) > 1 and entities[i].name else name
+
+
+def _key_hints(
+    entities: list[Entity], fields: list[dict[str, Any]], tables: list[TableEvidence | None], infer: bool
+) -> tuple[list[set[str]], list[list[tuple[str, str]]], list[Join], list[list[ForeignKey]]]:
+    """Unique columns, composite unique keys, inferred joins, and each table's foreign keys with the joins added."""
+    keys: list[list[ForeignKey]] = [list(entity.foreign_keys) for entity in entities]
+    if not infer:
+        return [set() for _ in entities], [[] for _ in entities], [], keys
+    unique = [{name for name in fields[i] if table is not None and table.is_unique(name)} for i, table in enumerate(tables)]
+    composite = [
+        [pair for pair in table.composite_unique() if pair[0] in fields[i] and pair[1] in fields[i]] if table is not None else []
+        for i, table in enumerate(tables)
+    ]
+    joins = _candidate_joins(entities, fields, tables, unique) + _candidate_pair_joins(fields, tables, composite)
+    # Two tables that each hold the other's key under one name are a tie, not a join: neither is the parent.
+    seen = set(joins)
+    joins = [item for item in joins if (item[2], item[3], item[0], item[1]) not in seen]
+    for child, names, parent, target in joins:
+        keys[child].append(ForeignKey(names, entities[parent].name or "", target, inferred=True))
+    return unique, composite, joins, keys
+
+
+def _profiles(fields: list[dict[str, Any]], tables: list[TableEvidence | None]) -> list[dict[str, tuple[str, ...]]]:
+    """The column hints of every table that has evidence."""
+    return [
+        {name: phrases for name in fields[i] if (phrases := table.phrases(name))} if table is not None else {}
+        for i, table in enumerate(tables)
+    ]
+
+
+def _public_labels(
+    entities: list[Entity], fields: list[dict[str, Any]], tables: list[TableEvidence | None], evidence: Evidence
+) -> tuple[list[dict[str, tuple[str, ...]]], list[str]]:
+    """The values listed for columns declared public, and the notes on what was left out or not found."""
+    labelled: list[dict[str, tuple[str, ...]]] = [{} for _ in entities]
+    notes: list[str] = []
+    for i, table in enumerate(tables):
+        if table is None:
+            continue
+        for name in fields[i]:
+            outcome = table.label_values(name)
+            if outcome is None:
+                continue
+            values, reason, left_out = outcome
+            where = _where(entities, i, name)
+            if not values:
+                notes.append(f"{where}: values not listed, because {reason}")
+                continue
+            labelled[i][name] = values
+            if left_out:
+                notes.append(
+                    f"{where}: values seen fewer than {MIN_LABEL_COUNT} times, or that are not plain labels, are left out of the list"
+                )
+    missing = sorted(evidence.public - evidence.matched)
+    if missing:
+        notes.append(f"declared public but not found as a column: {', '.join(missing)}")
+    return labelled, notes
 
 
 def _fields_of(node: Node) -> dict[str, Any]:
