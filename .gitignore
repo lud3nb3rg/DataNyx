@@ -35,3 +35,6 @@ pseudonyms.key
 site/
 
 .claude/
+.benchmarks/
+.archify/
+.venv/
